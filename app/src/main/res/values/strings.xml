@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">CCS Calendar Sync</string>
+    <string name="watcher_name">CCS results watcher</string>
+    <string name="watcher_description">Reads the \"of N Search Results\" line in CCS and beeps or speaks when the number changes. It only reads the screen; it never taps or types, and this app has no internet access.</string>
 </resources>

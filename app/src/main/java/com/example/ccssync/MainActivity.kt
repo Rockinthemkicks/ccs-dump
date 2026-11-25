@@ -8,10 +8,12 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -28,6 +30,8 @@ class MainActivity : Activity() {
     private lateinit var rebuildButton: Button
     private lateinit var statusText: TextView
     private lateinit var logText: TextView
+    private lateinit var watchText: TextView
+    private lateinit var watchButton: Button
     private var calendars: List<CalendarStore.Cal> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -77,6 +81,41 @@ class MainActivity : Activity() {
 
         statusText = text("")
         col.addView(statusText)
+
+        col.addView(text("Search results watcher", 18f, bold = true))
+        col.addView(text(
+            "Beeps and/or speaks when the \"of N Search Results\" number in CCS changes. " +
+                "It needs Android's accessibility access to read the CCS screen. It only reads " +
+                "(never taps) and once it has found CCS it ignores every other app.", 13f
+        ))
+        watchText = text("")
+        col.addView(watchText)
+        watchButton = Button(this).apply {
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
+        col.addView(watchButton)
+        col.addView(CheckBox(this).apply {
+            text = "Beep"
+            isChecked = WatchPrefs.beep(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> WatchPrefs.setBeep(this@MainActivity, on) }
+        })
+        col.addView(CheckBox(this).apply {
+            text = "Speak the new number"
+            isChecked = WatchPrefs.speak(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> WatchPrefs.setSpeak(this@MainActivity, on) }
+        })
+        col.addView(Button(this).apply {
+            text = "Test alert (uses media volume)"
+            setOnClickListener { CountWatcher.test(this@MainActivity) }
+        })
+        col.addView(Button(this).apply {
+            text = "Look for CCS again"
+            setOnClickListener {
+                CountWatcher.forgetApp(this@MainActivity)
+                refresh()
+            }
+        })
+
         col.addView(text("Recent activity", bold = true))
         logText = text("", 13f)
         col.addView(logText)
@@ -125,6 +164,17 @@ class MainActivity : Activity() {
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
         }
+        val on = CountWatcher.isOn()
+        val app = WatchPrefs.learnedPackage(this)
+        watchText.text = when {
+            !on -> "Watcher: off. Tap below, choose \"CCS results watcher\" and turn it on. " +
+                "If Android says it's a restricted setting: App info for this app → ⋮ → " +
+                "Allow restricted settings, then try again."
+            app == null -> "Watcher: on. Open a CCS search once so it can find CCS."
+            else -> "Watcher: on, watching $app"
+        }
+        watchButton.text = if (on) "Accessibility settings" else "Turn on the watcher"
+
         val log = Prefs.log(this)
         logText.text = if (log.isEmpty()) "Nothing yet." else log.joinToString("\n\n")
     }
