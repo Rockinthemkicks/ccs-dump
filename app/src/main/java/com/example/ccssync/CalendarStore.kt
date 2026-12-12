@@ -70,7 +70,8 @@ object CalendarStore {
                 val desc = c.getString(4) ?: ""
                 val m = TAG.find(desc)
                 val key = m?.groupValues?.get(1)
-                val pairing = key?.substringBefore(':') ?: TITLE.find(title)?.groupValues?.get(1)
+                val pairing = (key?.substringBefore(':') ?: TITLE.find(title)?.groupValues?.get(1))
+                    ?.let { TripParser.normalizePairing(it) }
                 val end = if (c.isNull(2)) c.getLong(1) else c.getLong(2)
                 out.add(AppEvent(c.getLong(0), c.getLong(1), end, pairing, key,
                     m?.groupValues?.get(2)?.toLongOrNull() ?: 0L, title, c.getInt(5) == 1))
@@ -161,6 +162,37 @@ object CalendarStore {
                 context.contentResolver.delete(ContentUris.withAppendedId(Events.CONTENT_URI, it.id), null, null)
             }
         }
+    }
+
+    /**
+     * A CCS month screenshot lists every trip you have that month. Removes trips
+     * this app added that start in that month but aren't on it any more
+     * (dropped, traded, or a misread leftover). Returns the removed trip codes.
+     */
+    fun removeTripsMissing(context: Context, view: TripParser.MonthView): List<String> {
+        val zone = java.time.ZoneId.systemDefault()
+        val first = view.month.atDay(1)
+        val last = view.month.atEndOfMonth()
+        val day = 24L * 60 * 60 * 1000
+        val from = first.atStartOfDay(zone).toInstant().toEpochMilli() - 2 * day
+        val to = last.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() + 14 * day
+        val events = appEvents(context, -1, from, to)
+        // One group per trip: its key, or for untagged events its code.
+        val groups = events.groupBy { it.key ?: ("untagged:" + it.pairing) }
+        val removed = ArrayList<String>()
+        for ((_, evs) in groups) {
+            val code = TripParser.normalizePairing(evs.first().pairing ?: continue)
+            if (code in view.codes) continue
+            // When the trip starts: its earliest timed duty (all-day bars are stored in UTC).
+            val timed = evs.filter { !it.allDay }
+            val startMs = (timed.ifEmpty { evs }).minOf { it.start }
+            val startDay = java.time.Instant.ofEpochMilli(startMs)
+                .atZone(if (timed.isEmpty()) java.time.ZoneOffset.UTC else zone).toLocalDate()
+            if (startDay.isBefore(first) || startDay.isAfter(last)) continue
+            for (e in evs) context.contentResolver.delete(ContentUris.withAppendedId(Events.CONTENT_URI, e.id), null, null)
+            removed.add(code)
+        }
+        return removed.distinct()
     }
 
     /** Removes everything this app has added to the calendar (for a clean rebuild). */

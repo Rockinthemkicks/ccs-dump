@@ -213,7 +213,12 @@ class MainActivity : Activity() {
         val outdated = results.filterIsInstance<Sync.Outcome.Outdated>()
         val skipped = if (outdated.isNotEmpty())
             "\nSkipped as out of date: " + outdated.joinToString { it.trip.pairing } else ""
-        return when {
+        val months = results.filterIsInstance<Sync.Outcome.MonthChecked>()
+        val monthNote = months.joinToString("") { m ->
+            "\n" + m.month + ": " + (if (m.removed.isEmpty()) "nothing to remove" else "removed " + m.removed.joinToString())
+        }
+        if (added.isEmpty() && months.isNotEmpty()) return "Checked the month view." + monthNote + skipped
+        return monthNote.trimStart('\n').let { if (it.isEmpty()) "" else it + "\n" } + when {
             added.isNotEmpty() -> "Updated: " + added.joinToString { it.trip.pairing } + skipped +
                 (if (failed.isNotEmpty()) "\nProblems: " + failed.joinToString { it.message } else "")
             outdated.isNotEmpty() -> "Nothing changed." + skipped
