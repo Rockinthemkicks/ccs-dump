@@ -97,7 +97,7 @@ public final class TripParser {
 
     // -------------------------------------------------------------- parsing
 
-    private static final Pattern TIME = Pattern.compile("^(\\d{1,2})[:.](\\d{2})$");
+    private static final Pattern TIME = Pattern.compile("^(\\d{1,2})[:.](\\d{2})[A-Za-z]?$");
     private static final Pattern DATE = Pattern.compile("(\\d{1,2})/(\\d{1,2})/(\\d{2,4})");
     private static final Pattern HEADER = Pattern.compile(
         "\\b([A-Z0-9]{4,8})\\s*[-–—]\\s*(\\d{1,2})/(\\d{1,2})/(\\d{2,4})");
@@ -160,7 +160,7 @@ public final class TripParser {
             if (m.find()) {
                 String code = m.group(1);
                 if (code.matches("^[A-Z].*") && !code.startsWith("UA")) {
-                    trip.pairing = code;
+                    trip.pairing = normalizePairing(code);
                     trip.startDate = toDate(m.group(2), m.group(3), m.group(4));
                     break;
                 }
@@ -334,6 +334,22 @@ public final class TripParser {
             int firstLeg = dutyFirstLeg.get(di);
             if (from[firstLeg] == null) from[firstLeg] = c;
             if (firstLeg > 0 && to[firstLeg - 1] == null) to[firstLeg - 1] = c;
+        }
+        // The trip code's first letter is the base the trip starts and ends at
+        // (F1399 = SFO, D... = DEN), including out-of-base pickups. It's read
+        // cleanly, unlike the underlined airport codes, so it settles both ends.
+        String base = baseFor(trip.pairing);
+        if (base != null && nLegs > 0) {
+            boolean readsAgree = from[0] != null && from[0].equals(to[nLegs - 1]);
+            if (readsAgree && !from[0].equals(base)) {
+                // Both ends read exactly as another airport: trust the screen over the code.
+                trip.warnings.add("Trip code " + trip.pairing + " suggests " + base + " but the trip starts and ends at " + from[0]);
+            } else {
+                if (from[0] == null) from[0] = base;
+                if (to[nLegs - 1] == null) to[nLegs - 1] = base;
+                if (!from[0].equals(base) && !readsAgree) from[0] = base;
+                if (!to[nLegs - 1].equals(base) && !readsAgree) to[nLegs - 1] = base;
+            }
         }
         connect(from, to);
         for (int k = 0; k < nLegs; k++) {
@@ -582,6 +598,70 @@ public final class TripParser {
         }
         if (airports.zoneFor(raw) != null) return raw;
         return null;
+    }
+
+    /** Trip codes are a letter then digits/letters; "DO896" is D0896 misread. */
+    static String normalizePairing(String code) {
+        if (code == null || code.length() < 2) return code;
+        String c = code.toUpperCase(Locale.US);
+        String rest = c.substring(1);
+        if (rest.matches("[0-9O]+") && rest.matches(".*\\d.*")) rest = rest.replace('O', '0');
+        return c.charAt(0) + rest;
+    }
+
+    // ------------------------------------------------- month view
+
+    /** The CCS month calendar: which trip codes it shows for which month. */
+    public static final class MonthView {
+        public java.time.YearMonth month;
+        public final Set<String> codes = new HashSet<>();
+    }
+
+    private static final Pattern MONTH_HEADER = Pattern.compile(
+        "\\b(JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\\s*(20\\d\\d)\\b");
+    private static final Pattern TRIP_CODE = Pattern.compile("^[A-Z][0-9A-Z]{3,6}$");
+
+    /**
+     * Reads a screenshot of the CCS month calendar ("December 2026" with trip
+     * codes like F5013 in the day cells). Returns null if it isn't one.
+     */
+    public static MonthView parseMonth(List<Word> words) {
+        if (words == null || words.isEmpty()) return null;
+        StringBuilder all = new StringBuilder();
+        for (Word w : words) all.append(w.text).append(' ');
+        String up = all.toString().toUpperCase(Locale.US);
+        // A trip details page also has dates; month pages have none of these.
+        if (up.contains("REPORT") || up.contains("CHECK-IN") || up.contains("LAYOVER")) return null;
+        Matcher m = MONTH_HEADER.matcher(up);
+        if (!m.find()) return null;
+        MonthView v = new MonthView();
+        v.month = java.time.YearMonth.of(Integer.parseInt(m.group(2)),
+            java.time.Month.valueOf(m.group(1)));
+        for (Word w : words) {
+            String t = clean(w.text).toUpperCase(Locale.US);
+            if (!TRIP_CODE.matcher(t).matches() || !t.matches(".*\\d.*")) continue;
+            if (BASES.get(t.charAt(0)) == null) continue;
+            v.codes.add(normalizePairing(t));
+        }
+        return v.codes.isEmpty() ? null : v;
+    }
+
+    /** United flight attendant bases by the trip code's first letter. */
+    static final java.util.Map<Character, String> BASES = new java.util.HashMap<>();
+    static {
+        BASES.put('F', "SFO");
+        BASES.put('D', "DEN");
+        BASES.put('I', "ORD");
+        BASES.put('E', "EWR");
+        BASES.put('W', "IAD");
+        BASES.put('H', "IAH");
+        BASES.put('L', "LAX");
+    }
+
+    /** The base a trip starts and ends at, from its code (null if unknown). */
+    static String baseFor(String pairing) {
+        if (pairing == null || pairing.isEmpty() || pairing.equals("TRIP")) return null;
+        return BASES.get(Character.toUpperCase(pairing.charAt(0)));
     }
 
     private static ZoneId zone(String code, Airports airports, Trip trip) {

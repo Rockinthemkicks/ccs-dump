@@ -50,6 +50,7 @@ object Sync {
     sealed class Outcome {
         class Added(val trip: TripParser.Trip, val events: Int, val calendar: String) : Outcome()
         class Outdated(val trip: TripParser.Trip) : Outcome()
+        class MonthChecked(val month: java.time.YearMonth, val removed: List<String>) : Outcome()
         object NotATrip : Outcome()
         class Failed(val message: String) : Outcome()
     }
@@ -72,8 +73,28 @@ object Sync {
         if (!hasCalendarPermission(c)) return Outcome.Failed("Calendar access is off. Open the app to allow it.")
         val cal = CalendarStore.chosenCalendar(c) ?: return Outcome.Failed("No calendar found to write to.")
 
+        val ocr = try {
+            Ocr.read(c, uri)
+        } catch (e: Exception) {
+            return Outcome.Failed("Couldn't read the screenshot: ${e.message}")
+        }
+
+        // The CCS month calendar: remove trips that are no longer on it.
+        TripParser.parseMonth(ocr.words)?.let { view ->
+            val removed = try {
+                CalendarStore.removeTripsMissing(c, view)
+            } catch (e: Exception) {
+                return Outcome.Failed("Couldn't update the calendar: ${e.message}")
+            }
+            val name = view.month.month.getDisplayName(java.time.format.TextStyle.FULL, Locale.US) + " " + view.month.year
+            var line = "Checked $name: CCS shows ${view.codes.sorted().joinToString()}"
+            line += if (removed.isEmpty()) ". Nothing to remove" else ". Removed " + removed.joinToString() + " (no longer in CCS)"
+            Prefs.addLog(c, line)
+            if (notify && removed.isNotEmpty()) Notifier.show(c, "Removed ${removed.joinToString()} from your calendar", line)
+            return Outcome.MonthChecked(view.month, removed)
+        }
+
         val trip = try {
-            val ocr = Ocr.read(c, uri)
             val t = TripParser.parse(ocr.words, ocr.imageWidth, AirportZones.get(c))
             if (looksLikeTripPage(ocr.words)) Diagnostics.save(c, ocr, t)
             t
