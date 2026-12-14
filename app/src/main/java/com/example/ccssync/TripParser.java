@@ -656,6 +656,27 @@ public final class TripParser {
         return null;
     }
 
+    /** Two trip codes that differ only by look-alike characters (0/O, 9/O, 1/I, 8/B, 5/S). */
+    static boolean sameCode(String a, String b) {
+        if (a == null || b == null || a.length() != b.length()) return false;
+        a = a.toUpperCase(Locale.US);
+        b = b.toUpperCase(Locale.US);
+        int diffs = 0;
+        for (int i = 0; i < a.length(); i++) {
+            char x = a.charAt(i), y = b.charAt(i);
+            if (x == y) continue;
+            if (!lookAlike(x, y)) return false;
+            diffs++;
+        }
+        return diffs <= 2;
+    }
+
+    private static boolean lookAlike(char x, char y) {
+        String[] groups = {"0OQD9", "1IL", "8B", "5S", "2Z", "6G"};
+        for (String g : groups) if (g.indexOf(x) >= 0 && g.indexOf(y) >= 0) return true;
+        return false;
+    }
+
     /** Trip codes are a letter then digits/letters; "DO896" is D0896 misread. */
     static String normalizePairing(String code) {
         if (code == null || code.length() < 2) return code;
@@ -675,6 +696,15 @@ public final class TripParser {
         public final java.util.Map<String, Set<LocalDate>> codeDays = new java.util.HashMap<>();
         /** Every day that has a trip code written in it. */
         public final Set<LocalDate> daysWithCode = new HashSet<>();
+        /** First and last day the screenshot's grid shows (it includes a few days of the months around it). */
+        public LocalDate firstDay, lastDay;
+
+        /** True if CCS shows this trip code (allowing O/0 and 9/O-style misreads). */
+        public boolean shows(String code) {
+            if (code == null) return false;
+            for (String c : codes) if (sameCode(c, code)) return true;
+            return false;
+        }
     }
 
     private static final Pattern MONTH_HEADER = Pattern.compile(
@@ -715,6 +745,11 @@ public final class TripParser {
             if (rowYs.isEmpty() || w.cy() - rowYs.get(rowYs.size() - 1) > w.h() * 1.5) rowYs.add(w.cy());
         }
 
+        java.util.Map<Word, LocalDate> grid = gridDates(dayNums, rowYs, v.month);
+        for (LocalDate d : grid.values()) {
+            if (v.firstDay == null || d.isBefore(v.firstDay)) v.firstDay = d;
+            if (v.lastDay == null || d.isAfter(v.lastDay)) v.lastDay = d;
+        }
         for (Word w : words) {
             String t = clean(w.text).toUpperCase(Locale.US);
             if (!TRIP_CODE.matcher(t).matches() || !t.matches(".*\\d.*")) continue;

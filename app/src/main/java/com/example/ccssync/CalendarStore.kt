@@ -171,17 +171,16 @@ object CalendarStore {
     }
 
     /**
-     * A CCS month screenshot shows which trip is on which day. Removes a trip this
-     * app added only when CCS now shows a different trip on one of its days
-     * (traded, dropped and replaced, or a misread leftover). A trip whose days
-     * look empty is kept: the text reader can miss a code, and deleting a real
-     * trip is worse than leaving a dropped one. Returns the removed trip codes,
-     * and adds codes it kept but didn't see to `unseen`.
+     * A CCS month screenshot shows every trip you have on the days it covers.
+     * Removes trips this app added that start on those days but aren't shown
+     * (dropped, traded, a trip you only looked at, or a misread leftover).
+     * Look-alike codes count as shown (F9AH8D read as FOAH8D). Returns the
+     * removed trip codes; `unseen` is kept for compatibility and stays empty.
      */
     fun removeTripsMissing(context: Context, view: TripParser.MonthView, unseen: MutableList<String>): List<String> {
         val zone = java.time.ZoneId.systemDefault()
-        val first = view.month.atDay(1).minusDays(7)
-        val last = view.month.atEndOfMonth().plusDays(7)
+        val first = view.firstDay ?: view.month.atDay(1)
+        val last = view.lastDay ?: view.month.atEndOfMonth()
         val day = 24L * 60 * 60 * 1000
         val from = first.atStartOfDay(zone).toInstant().toEpochMilli() - 2 * day
         val to = last.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() + 14 * day
@@ -189,25 +188,16 @@ object CalendarStore {
         val groups = events.groupBy { it.key ?: ("untagged:" + it.pairing) }
         val removed = ArrayList<String>()
         for ((_, evs) in groups) {
-            val code = TripParser.normalizePairing(evs.first().pairing ?: continue)
-            if (code in view.codes) continue
+            val code = TripParser.normalizePairing(evs.first().pairing ?: "TRIP")
+            if (view.shows(code)) continue
             val timed = evs.filter { !it.allDay }
-            fun dayOf(ms: Long, allDay: Boolean) = java.time.Instant.ofEpochMilli(ms)
-                .atZone(if (allDay) java.time.ZoneOffset.UTC else zone).toLocalDate()
             val src = timed.ifEmpty { evs }
-            val startDay = src.minOf { dayOf(it.start, it.allDay) }
-            val endDay = src.maxOf { dayOf(if (it.allDay) it.end - 1 else it.end, it.allDay) }
-            if (endDay.isBefore(first) || startDay.isAfter(last)) continue
-            var d = startDay
-            var replaced = false
-            while (!d.isAfter(endDay)) {
-                if (d in view.daysWithCode) { replaced = true; break }
-                d = d.plusDays(1)
+            val startDay = src.minOf {
+                java.time.Instant.ofEpochMilli(it.start)
+                    .atZone(if (it.allDay) java.time.ZoneOffset.UTC else zone).toLocalDate()
             }
-            if (!replaced) {
-                unseen.add(code)
-                continue
-            }
+            // Only trips that start on a day this screenshot shows.
+            if (startDay.isBefore(first) || startDay.isAfter(last)) continue
             for (e in evs) context.contentResolver.delete(ContentUris.withAppendedId(Events.CONTENT_URI, e.id), null, null)
             removed.add(code)
         }

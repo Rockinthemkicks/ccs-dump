@@ -89,7 +89,7 @@ object Sync {
             }
             val name = view.month.month.getDisplayName(java.time.format.TextStyle.FULL, Locale.US) + " " + view.month.year
             var line = "Checked $name: CCS shows ${view.codes.sorted().joinToString()}"
-            line += if (removed.isEmpty()) ". Nothing to remove" else ". Removed " + removed.joinToString() + " (CCS shows another trip on those days)"
+            line += if (removed.isEmpty()) ". Nothing to remove" else ". Removed " + removed.joinToString() + " (not in CCS)"
             if (unseen.isNotEmpty()) line += ". Didn't see " + unseen.distinct().joinToString() +
                 " on CCS but kept it; if it was dropped, delete it in your calendar"
             Prefs.addLog(c, line)
