@@ -75,6 +75,23 @@ class MainActivity : Activity() {
         }
         col.addView(rebuildButton)
 
+        col.addView(Button(this).apply {
+            text = "Send troubleshooting info"
+            setOnClickListener {
+                worker.execute {
+                    val body = Diagnostics.bundle(applicationContext)
+                    runOnUiThread {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "CCS Calendar Sync troubleshooting")
+                            putExtra(Intent.EXTRA_TEXT, body)
+                        }
+                        startActivity(Intent.createChooser(send, "Send troubleshooting info"))
+                    }
+                }
+            }
+        })
+
         statusText = text("")
         col.addView(statusText)
         col.addView(text("Recent activity", bold = true))

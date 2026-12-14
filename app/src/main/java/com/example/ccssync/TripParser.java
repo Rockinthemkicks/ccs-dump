@@ -615,6 +615,10 @@ public final class TripParser {
     public static final class MonthView {
         public java.time.YearMonth month;
         public final Set<String> codes = new HashSet<>();
+        /** The day each code is shown on (the trip's first day, or a week's first day). */
+        public final java.util.Map<String, Set<LocalDate>> codeDays = new java.util.HashMap<>();
+        /** Every day that has a trip code written in it. */
+        public final Set<LocalDate> daysWithCode = new HashSet<>();
     }
 
     private static final Pattern MONTH_HEADER = Pattern.compile(
@@ -637,13 +641,92 @@ public final class TripParser {
         MonthView v = new MonthView();
         v.month = java.time.YearMonth.of(Integer.parseInt(m.group(2)),
             java.time.Month.valueOf(m.group(1)));
+        // Day numbers of the grid, to place each code on its date.
+        List<Word> dayNums = new ArrayList<>();
+        Word header = null;
+        for (Word w : words) {
+            String t = clean(w.text);
+            if (t.matches("\\d{1,2}") && Integer.parseInt(t) >= 1 && Integer.parseInt(t) <= 31) dayNums.add(w);
+            if (header == null && t.toUpperCase(Locale.US).matches("20\\d\\d")) header = w;
+        }
+        final double headerBottom = header == null ? 0 : header.bottom;
+        dayNums.removeIf(w -> w.top < headerBottom);
+        // Grid rows top to bottom; the first row may start in the previous month,
+        // the last rows may run into the next.
+        List<Double> rowYs = new ArrayList<>();
+        dayNums.sort(Comparator.comparingDouble(Word::cy));
+        for (Word w : dayNums) {
+            if (rowYs.isEmpty() || w.cy() - rowYs.get(rowYs.size() - 1) > w.h() * 1.5) rowYs.add(w.cy());
+        }
+
         for (Word w : words) {
             String t = clean(w.text).toUpperCase(Locale.US);
             if (!TRIP_CODE.matcher(t).matches() || !t.matches(".*\\d.*")) continue;
             if (BASES.get(t.charAt(0)) == null) continue;
-            v.codes.add(normalizePairing(t));
+            String code = normalizePairing(t);
+            v.codes.add(code);
+            LocalDate day = cellDate(w, dayNums, rowYs, v.month);
+            if (day != null) {
+                v.codeDays.computeIfAbsent(code, k -> new HashSet<>()).add(day);
+                v.daysWithCode.add(day);
+            }
         }
         return v.codes.isEmpty() ? null : v;
+    }
+
+    /** The date of the grid cell a code sits in: the nearest day number above it in its column. */
+    private static LocalDate cellDate(Word code, List<Word> dayNums, List<Double> rowYs, java.time.YearMonth month) {
+        Word best = null;
+        for (Word d : dayNums) {
+            if (d.cy() >= code.top) continue;
+            // Same column: the code starts just right of the cell's left edge, so
+            // compare with the day number's column (centered in the cell).
+            double colW = 1e9;
+            for (Word o : dayNums) {
+                if (o != d && Math.abs(o.cy() - d.cy()) < d.h()) colW = Math.min(colW, Math.abs(o.cx() - d.cx()));
+            }
+            if (colW == 1e9) colW = 160;
+            if (code.left < d.cx() - colW * 0.6 || code.left > d.cx() + colW * 0.5) continue;
+            if (best == null || d.cy() > best.cy()) best = d;
+        }
+        if (best == null) return null;
+        return gridDates(dayNums, rowYs, month).get(best);
+    }
+
+    /**
+     * Dates for the grid's day numbers, read in order: days before the first "1"
+     * are the previous month, days after the next "1" the following month.
+     */
+    private static java.util.Map<Word, LocalDate> gridDates(List<Word> dayNums, List<Double> rowYs, java.time.YearMonth month) {
+        List<Word> order = new ArrayList<>(dayNums);
+        order.sort((x, y) -> {
+            int rx = rowOf(x, rowYs), ry = rowOf(y, rowYs);
+            return rx != ry ? Integer.compare(rx, ry) : Double.compare(x.cx(), y.cx());
+        });
+        boolean anyOne = false;
+        for (Word w : order) if (clean(w.text).equals("1")) anyOne = true;
+        java.util.Map<Word, LocalDate> out = new java.util.HashMap<>();
+        int phase = anyOne ? -1 : 0;
+        int last = 0;
+        for (Word w : order) {
+            int day = Integer.parseInt(clean(w.text));
+            if (day < last && day <= 7 && last >= 28) phase++; // wrapped into a new month
+            else if (phase == -1 && day == 1) phase = 0;
+            last = day;
+            java.time.YearMonth ym = month.plusMonths(Math.max(-1, Math.min(1, phase)));
+            try {
+                out.put(w, ym.atDay(day));
+            } catch (Exception e) {
+                // not a real date (misread number)
+            }
+        }
+        return out;
+    }
+
+    private static int rowOf(Word w, List<Double> rowYs) {
+        int row = 0;
+        for (int i = 0; i < rowYs.size(); i++) if (Math.abs(rowYs.get(i) - w.cy()) < w.h() * 1.5) row = i;
+        return row;
     }
 
     /** United flight attendant bases by the trip code's first letter. */

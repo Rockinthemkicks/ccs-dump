@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.ccssync"
         minSdk = 29
         targetSdk = 34
-        versionCode = 9
-        versionName = "2.7"
+        versionCode = 10
+        versionName = "2.8"
     }
 
     compileOptions {

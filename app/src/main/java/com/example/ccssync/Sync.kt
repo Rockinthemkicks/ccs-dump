@@ -81,14 +81,17 @@ object Sync {
 
         // The CCS month calendar: remove trips that are no longer on it.
         TripParser.parseMonth(ocr.words)?.let { view ->
+            val unseen = ArrayList<String>()
             val removed = try {
-                CalendarStore.removeTripsMissing(c, view)
+                CalendarStore.removeTripsMissing(c, view, unseen)
             } catch (e: Exception) {
                 return Outcome.Failed("Couldn't update the calendar: ${e.message}")
             }
             val name = view.month.month.getDisplayName(java.time.format.TextStyle.FULL, Locale.US) + " " + view.month.year
             var line = "Checked $name: CCS shows ${view.codes.sorted().joinToString()}"
-            line += if (removed.isEmpty()) ". Nothing to remove" else ". Removed " + removed.joinToString() + " (no longer in CCS)"
+            line += if (removed.isEmpty()) ". Nothing to remove" else ". Removed " + removed.joinToString() + " (CCS shows another trip on those days)"
+            if (unseen.isNotEmpty()) line += ". Didn't see " + unseen.distinct().joinToString() +
+                " on CCS but kept it; if it was dropped, delete it in your calendar"
             Prefs.addLog(c, line)
             if (notify && removed.isNotEmpty()) Notifier.show(c, "Removed ${removed.joinToString()} from your calendar", line)
             return Outcome.MonthChecked(view.month, removed)
@@ -258,6 +261,16 @@ object Notifier {
  * it, to Downloads/ccs-sync/ so problems can be checked. Text only, stays on the phone.
  */
 object Diagnostics {
+    /** The activity log plus the most recent screenshot readings, as one text to share. */
+    fun bundle(c: Context): String {
+        val sb = StringBuilder("CCS Calendar Sync troubleshooting\n\nRECENT ACTIVITY\n")
+        Prefs.log(c).forEach { sb.append(it).append('\n') }
+        val files = java.io.File(c.filesDir, "diag").listFiles()?.sortedByDescending { it.lastModified() }?.take(10)
+        files?.forEach { f -> sb.append("\n===== ").append(f.name).append(" =====\n").append(f.readText()) }
+        if (files.isNullOrEmpty()) sb.append("\n(no screenshot readings saved yet)\n")
+        return sb.toString()
+    }
+
     fun save(c: Context, ocr: Ocr.Result, trip: TripParser.Trip?) {
         try {
             val sb = StringBuilder()
@@ -284,6 +297,10 @@ object Diagnostics {
                 put(MediaStore.Downloads.MIME_TYPE, "text/plain")
                 put(MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS + "/ccs-sync")
             }
+            // Also keep a private copy so the app can share it in one tap.
+            val dir = java.io.File(c.filesDir, "diag").apply { mkdirs() }
+            java.io.File(dir, name).writeText(sb.toString())
+            dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(15)?.forEach { it.delete() }
             val out = c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
             c.contentResolver.openOutputStream(out)?.use { it.write(sb.toString().toByteArray()) }
         } catch (e: Exception) {
