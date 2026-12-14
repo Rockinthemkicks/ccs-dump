@@ -69,6 +69,15 @@ class MainActivity : Activity() {
         }
         col.addView(scanButton)
 
+        col.addView(android.widget.CheckBox(this).apply {
+            text = "Also add each duty day as its own event (report to release)"
+            isChecked = Prefs.dutyEvents(this@MainActivity)
+            setOnCheckedChangeListener { _, on ->
+                Prefs.setDutyEvents(this@MainActivity, on)
+                statusText.text = "Changed. Tap Rebuild to update trips already in your calendar."
+            }
+        })
+
         rebuildButton = Button(this).apply {
             text = "Rebuild calendar from screenshots"
             setOnClickListener { confirmRebuild() }

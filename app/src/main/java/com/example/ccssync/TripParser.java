@@ -896,7 +896,8 @@ public final class TripParser {
             route.append('-').append(d.legs.get(d.legs.size() - 1).to);
         }
         route.append('-').append(last.legs.get(last.legs.size() - 1).to);
-        t.title = "\u2708 " + trip.pairing + " \u00b7 " + days + "-day trip \u00b7 " + route;
+        t.title = "\u2708 " + trip.pairing + " \u00b7 " + (days == 1 ? "Rpt " + HM.format(first.report) : days + "-day trip")
+            + " \u00b7 " + route;
 
         StringBuilder sb = new StringBuilder();
         sb.append("Report ").append(HM.format(first.report)).append(' ').append(first.legs.get(0).from)

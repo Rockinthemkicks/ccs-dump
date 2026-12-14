@@ -20,6 +20,10 @@ object Prefs {
     private fun p(c: Context) = c.getSharedPreferences("sync", Context.MODE_PRIVATE)
 
     fun calendarId(c: Context) = p(c).getLong("calendar", -1L)
+
+    /** Also add each duty day as its own timed event (off: one all-day bar per trip). */
+    fun dutyEvents(c: Context) = p(c).getBoolean("dutyEvents", false)
+    fun setDutyEvents(c: Context, on: Boolean) = p(c).edit().putBoolean("dutyEvents", on).apply()
     fun setCalendarId(c: Context, id: Long) = p(c).edit().putLong("calendar", id).apply()
 
     /** Newest screenshot (MediaStore DATE_ADDED, seconds) already looked at. */

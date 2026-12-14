@@ -102,8 +102,14 @@ object CalendarStore {
 
         val nearby = appEvents(context, calId, newStart - 12 * day, newEnd + 12 * day)
         val week = 7 * day
+        // Trip bars are all-day and stored in UTC, so compare them by date.
+        val span = TripParser.toSpan(trip)
+        val utc = java.time.ZoneOffset.UTC
+        val spanStart = span.firstDay.atStartOfDay(utc).toInstant().toEpochMilli()
+        val spanEnd = span.lastDay.plusDays(1).atStartOfDay(utc).toInstant().toEpochMilli()
         val direct = nearby.filter { e ->
             (!e.allDay && e.start < newEnd && e.end > newStart) ||
+                (e.allDay && e.start < spanEnd && e.end > spanStart) ||
                 (e.pairing == trip.pairing && e.start > newStart - week && e.start < newEnd + week)
         }
         // Whole trips: every event sharing a key (or, for untagged ones, a trip code) with a direct hit.
@@ -124,7 +130,8 @@ object CalendarStore {
             }
         }
 
-        for (e in events) {
+        val dutyEvents = Prefs.dutyEvents(context)
+        if (dutyEvents) for (e in events) {
             val v = ContentValues().apply {
                 put(Events.CALENDAR_ID, calId)
                 put(Events.TITLE, e.title)
@@ -138,21 +145,24 @@ object CalendarStore {
             }
             if (cr.insert(Events.CONTENT_URI, v) == null) Prefs.addLog(context, "Couldn't add \"${e.title}\" (calendar refused)")
         }
-        // All-day bar across the days the trip covers (multi-day trips only).
-        val span = TripParser.toSpan(trip)
-        if (span.lastDay.isAfter(span.firstDay)) {
-            val utc = java.time.ZoneOffset.UTC
+        // All-day bar across the days the trip covers. With duty-day events off
+        // it's the only entry, so it carries every duty day's details and is
+        // added for one-day trips too.
+        if (!dutyEvents || span.lastDay.isAfter(span.firstDay)) {
+            val details = if (dutyEvents) span.description
+                else span.description.replace("Each duty day is a separate timed event.\n", "") +
+                    "\n" + events.joinToString("\n") { it.description }
             val v = ContentValues().apply {
                 put(Events.CALENDAR_ID, calId)
                 put(Events.TITLE, span.title)
-                put(Events.DESCRIPTION, span.description + tag(trip, shotMillis))
+                put(Events.DESCRIPTION, details + tag(trip, shotMillis))
                 put(Events.ALL_DAY, 1)
                 put(Events.DTSTART, span.firstDay.atStartOfDay(utc).toInstant().toEpochMilli())
                 put(Events.DTEND, span.lastDay.plusDays(1).atStartOfDay(utc).toInstant().toEpochMilli())
                 put(Events.EVENT_TIMEZONE, "UTC")
-                put(Events.AVAILABILITY, Events.AVAILABILITY_FREE)
+                put(Events.AVAILABILITY, if (dutyEvents) Events.AVAILABILITY_FREE else Events.AVAILABILITY_BUSY)
             }
-            cr.insert(Events.CONTENT_URI, v)
+            if (cr.insert(Events.CONTENT_URI, v) == null) Prefs.addLog(context, "Couldn't add \"${span.title}\" (calendar refused)")
         }
         removeExactDuplicates(context, newStart - 12 * day, newEnd + 12 * day)
 

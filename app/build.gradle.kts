@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.ccssync"
         minSdk = 29
         targetSdk = 34
-        versionCode = 14
-        versionName = "3.2"
+        versionCode = 15
+        versionName = "3.3"
     }
 
     // One fixed debug key for every build, so a new APK installs over the old
