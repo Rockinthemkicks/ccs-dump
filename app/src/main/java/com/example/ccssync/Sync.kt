@@ -51,6 +51,7 @@ object Sync {
         class Added(val trip: TripParser.Trip, val events: Int, val calendar: String) : Outcome()
         class Outdated(val trip: TripParser.Trip) : Outcome()
         class MonthChecked(val month: java.time.YearMonth, val removed: List<String>) : Outcome()
+        class MonthDeferred(val month: java.time.YearMonth, val uri: Uri, val shot: Long) : Outcome()
         object NotATrip : Outcome()
         class Failed(val message: String) : Outcome()
     }
@@ -69,7 +70,7 @@ object Sync {
      * Reads one image; adds it to the calendar if it's a CCS trip page.
      * @param shotMillis when the screenshot was taken; newer screenshots win.
      */
-    fun processImage(c: Context, uri: Uri, notify: Boolean, shotMillis: Long): Outcome = synchronized(lock) {
+    fun processImage(c: Context, uri: Uri, notify: Boolean, shotMillis: Long, deferMonth: Boolean = false): Outcome = synchronized(lock) {
         if (!hasCalendarPermission(c)) return Outcome.Failed("Calendar access is off. Open the app to allow it.")
         val cal = CalendarStore.chosenCalendar(c) ?: return Outcome.Failed("No calendar found to write to.")
 
@@ -81,6 +82,7 @@ object Sync {
 
         // The CCS month calendar: remove trips that are no longer on it.
         TripParser.parseMonth(ocr.words)?.let { view ->
+            if (deferMonth) return Outcome.MonthDeferred(view.month, uri, shotMillis)
             val unseen = ArrayList<String>()
             val removed = try {
                 CalendarStore.removeTripsMissing(c, view, unseen)
@@ -181,7 +183,16 @@ object Sync {
         val cal = CalendarStore.chosenCalendar(c) ?: return 0 to listOf(Outcome.Failed("No calendar found."))
         val removed = CalendarStore.deleteAllAppEvents(c, cal.id)
         Prefs.addLog(c, "Rebuild: removed $removed old event${if (removed == 1) "" else "s"}, re-reading $days days of screenshots")
-        removed to scanNew(c, notify = false, sinceSeconds = System.currentTimeMillis() / 1000 - days * 24L * 3600)
+        // Trip pages first, then the newest month view of each month, so the
+        // month check has the final say (it removes trips CCS no longer shows).
+        val results = ArrayList(scanNew(c, notify = false,
+            sinceSeconds = System.currentTimeMillis() / 1000 - days * 24L * 3600, deferMonth = true))
+        val months = results.filterIsInstance<Outcome.MonthDeferred>()
+        results.removeAll(months)
+        for (m in months.groupBy { it.month }.values.map { g -> g.maxBy { it.shot } }) {
+            results.add(processImage(c, m.uri, notify = false, shotMillis = m.shot))
+        }
+        removed to results
     }
 
     /**
@@ -189,7 +200,7 @@ object Sync {
      * skipped by file name when the phone records the app in it (Xiaomi does),
      * otherwise they're read and ignored unless they're a CCS trip page.
      */
-    fun scanNew(c: Context, notify: Boolean, sinceSeconds: Long? = null): List<Outcome> = synchronized(lock) {
+    fun scanNew(c: Context, notify: Boolean, sinceSeconds: Long? = null, deferMonth: Boolean = false): List<Outcome> = synchronized(lock) {
         if (!hasPhotoPermission(c)) return emptyList()
         val since = sinceSeconds ?: Prefs.lastSeen(c)
         val results = ArrayList<Outcome>()
@@ -215,7 +226,7 @@ object Sync {
                 if (!isCandidate(name, path)) continue
                 val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
                 val shot = if (taken > 0) taken else added * 1000
-                results.add(processImage(c, uri, notify, shot))
+                results.add(processImage(c, uri, notify, shot, deferMonth))
             }
         }
         if (sinceSeconds == null || newest > Prefs.lastSeen(c)) Prefs.setLastSeen(c, maxOf(newest, Prefs.lastSeen(c)))
