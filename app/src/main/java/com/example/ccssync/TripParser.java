@@ -352,10 +352,22 @@ public final class TripParser {
             }
         }
         connect(from, to);
+        // Fuzzy matches: where a misread code could be several airports ("ANS":
+        // AMS or ANC), pick the one the connecting flight's code also allows.
+        List<List<String>> fromC = new ArrayList<>(), toC = new ArrayList<>();
         for (int k = 0; k < nLegs; k++) {
-            RawLeg l = allLegs.get(k);
-            if (from[k] == null) from[k] = resolveAirport(l.fromRaw, airports);
-            if (to[k] == null) to[k] = resolveAirport(l.toRaw, airports);
+            fromC.add(airportCandidates(allLegs.get(k).fromRaw));
+            toC.add(airportCandidates(allLegs.get(k).toRaw));
+        }
+        for (int k = 0; k < nLegs; k++) {
+            if (to[k] == null) {
+                List<String> other = k + 1 < nLegs ? (from[k + 1] != null ? List.of(from[k + 1]) : fromC.get(k + 1)) : null;
+                to[k] = pickAirport(toC.get(k), other, allLegs.get(k).toRaw, airports);
+            }
+            if (from[k] == null) {
+                List<String> other = k > 0 ? (to[k - 1] != null ? List.of(to[k - 1]) : toC.get(k - 1)) : null;
+                from[k] = pickAirport(fromC.get(k), other, allLegs.get(k).fromRaw, airports);
+            }
         }
         connect(from, to);
         if (nLegs > 1) {
@@ -382,7 +394,11 @@ public final class TripParser {
             LocalTime firstDep = time(first.depTime);
 
             LocalDate date = rd.date;
-            if (date == null && first.dayOfMonth != null) date = dayOnOrAfter(trip.startDate, first.dayOfMonth);
+            if (date == null && first.dayOfMonth != null) {
+                LocalDate b = dayOnOrAfter(trip.startDate, first.dayOfMonth);
+                LocalDate min = prevEnd == null ? trip.startDate : prevEnd.toLocalDate();
+                if (b != null && !b.isBefore(min) && !b.isAfter(min.plusDays(3))) date = b;
+            }
             if (date == null && di == 0) date = trip.startDate;
 
             LocalTime reportTime = rd.report;
@@ -424,14 +440,18 @@ public final class TripParser {
                 ZoneId zFrom = zone(leg.from, airports, trip);
                 ZoneId zTo = zone(leg.to, airports, trip);
 
-                LocalDate depDate;
-                if (rl.dayOfMonth != null) depDate = dayOnOrAfter(trip.startDate, rl.dayOfMonth);
-                else if (prevArr != null) depDate = prevArr.withZoneSameInstant(zFrom).toLocalDate();
-                else depDate = duty.report.withZoneSameInstant(zFrom).toLocalDate();
-
-                ZonedDateTime depZ = ZonedDateTime.of(depDate, dep, zFrom);
-                ZonedDateTime floor = prevArr != null ? prevArr : duty.report;
-                if (rl.dayOfMonth == null) {
+                // The flight leaves after the report (or the previous arrival).
+                // The small date bubble beside it is often misread ("24" as "22",
+                // "13" as "3"), so it's only trusted when it agrees with that.
+                ZonedDateTime floor = prevArr != null ? prevArr : duty.report.minusHours(1);
+                LocalDate expected = floor.withZoneSameInstant(zFrom).toLocalDate();
+                LocalDate badge = rl.dayOfMonth != null ? dayOnOrAfter(trip.startDate, rl.dayOfMonth) : null;
+                ZonedDateTime depZ;
+                if (badge != null && !badge.isBefore(expected) && !badge.isAfter(expected.plusDays(1))) {
+                    depZ = ZonedDateTime.of(badge, dep, zFrom);
+                    if (depZ.isBefore(floor)) depZ = depZ.plusDays(1);
+                } else {
+                    depZ = ZonedDateTime.of(expected, dep, zFrom);
                     while (depZ.isBefore(floor)) depZ = depZ.plusDays(1);
                 }
 
@@ -548,6 +568,42 @@ public final class TripParser {
             }
         }
         return sb.toString();
+    }
+
+    /** United stations a misread code could be, closest first (up to two look-alike letters). */
+    static List<String> airportCandidates(String raw) {
+        List<String> out = new ArrayList<>();
+        if (raw == null) return out;
+        if (PREFERRED.contains(raw)) { out.add(raw); return out; }
+        for (int i = 0; i < 3; i++) {
+            for (String[] c : CONFUSIONS) {
+                if (raw.charAt(i) != c[0].charAt(0)) continue;
+                String v = raw.substring(0, i) + c[1] + raw.substring(i + 1);
+                if (PREFERRED.contains(v) && !out.contains(v)) out.add(v);
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            for (String[] c1 : CONFUSIONS) {
+                if (raw.charAt(i) != c1[0].charAt(0)) continue;
+                String v1 = raw.substring(0, i) + c1[1] + raw.substring(i + 1);
+                for (int j = i + 1; j < 3; j++) {
+                    for (String[] c2 : CONFUSIONS) {
+                        if (v1.charAt(j) != c2[0].charAt(0)) continue;
+                        String v2 = v1.substring(0, j) + c2[1] + v1.substring(j + 1);
+                        if (PREFERRED.contains(v2) && !out.contains(v2)) out.add(v2);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String pickAirport(List<String> cands, List<String> neighbour, String raw, Airports airports) {
+        if (neighbour != null) {
+            for (String c : cands) if (neighbour.contains(c)) return c;
+        }
+        if (!cands.isEmpty()) return cands.get(0);
+        return raw != null && airports.zoneFor(raw) != null ? raw : null;
     }
 
     /** Fills gaps so each departure matches the previous arrival. */

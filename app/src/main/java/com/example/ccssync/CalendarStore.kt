@@ -21,7 +21,9 @@ object CalendarStore {
         )
         context.contentResolver.query(
             Calendars.CONTENT_URI, proj,
-            "${Calendars.CALENDAR_ACCESS_LEVEL} >= ? AND ${Calendars.VISIBLE} = 1",
+            // Only calendars the phone syncs and shows: Google Calendar hides the
+            // others, so events written there never appear.
+            "${Calendars.CALENDAR_ACCESS_LEVEL} >= ? AND ${Calendars.VISIBLE} = 1 AND ${Calendars.SYNC_EVENTS} = 1",
             arrayOf(Calendars.CAL_ACCESS_CONTRIBUTOR.toString()), null
         )?.use { c ->
             while (c.moveToNext()) {
@@ -116,7 +118,11 @@ object CalendarStore {
             return WriteResult(0, emptyList(), newerShotExists = true)
         }
 
-        for (e in toRemove) cr.delete(ContentUris.withAppendedId(Events.CONTENT_URI, e.id), null, null)
+        for (e in toRemove) {
+            if (cr.delete(ContentUris.withAppendedId(Events.CONTENT_URI, e.id), null, null) == 0) {
+                Prefs.addLog(context, "Couldn't remove \"${e.title}\" (calendar refused)")
+            }
+        }
 
         for (e in events) {
             val v = ContentValues().apply {
@@ -130,7 +136,7 @@ object CalendarStore {
                 put(Events.EVENT_END_TIMEZONE, e.end.zone.id)
                 put(Events.AVAILABILITY, Events.AVAILABILITY_BUSY)
             }
-            cr.insert(Events.CONTENT_URI, v)
+            if (cr.insert(Events.CONTENT_URI, v) == null) Prefs.addLog(context, "Couldn't add \"${e.title}\" (calendar refused)")
         }
         // All-day bar across the days the trip covers (multi-day trips only).
         val span = TripParser.toSpan(trip)
@@ -206,6 +212,39 @@ object CalendarStore {
             removed.add(code)
         }
         return removed.distinct()
+    }
+
+    /** Every trip event the phone's calendars hold, and where: for troubleshooting. */
+    fun describeAppEvents(context: Context): String {
+        val cals = HashMap<Long, String>()
+        context.contentResolver.query(
+            Calendars.CONTENT_URI,
+            arrayOf(Calendars._ID, Calendars.CALENDAR_DISPLAY_NAME, Calendars.ACCOUNT_NAME, Calendars.ACCOUNT_TYPE,
+                Calendars.VISIBLE, Calendars.SYNC_EVENTS, Calendars.CALENDAR_ACCESS_LEVEL),
+            null, null, null
+        )?.use { c ->
+            while (c.moveToNext()) {
+                cals[c.getLong(0)] = "${c.getString(1)} [${c.getString(2)} ${c.getString(3)}" +
+                    " visible=${c.getInt(4)} sync=${c.getInt(5)} access=${c.getInt(6)}]"
+            }
+        }
+        val sb = StringBuilder("CALENDARS\n")
+        cals.forEach { (id, d) -> sb.append("  #").append(id).append(' ').append(d).append('\n') }
+        sb.append("TRIP EVENTS (including ones marked deleted)\n")
+        val fmt = java.time.format.DateTimeFormatter.ofPattern("MMM d HH:mm", java.util.Locale.US)
+        context.contentResolver.query(
+            Events.CONTENT_URI,
+            arrayOf(Events._ID, Events.CALENDAR_ID, Events.TITLE, Events.DTSTART, Events.DELETED, Events.ALL_DAY),
+            "${Events.TITLE} LIKE '\u2708%' OR ${Events.DESCRIPTION} LIKE '%[ccs-sync:%'", null, "${Events.DTSTART} ASC"
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val start = java.time.Instant.ofEpochMilli(c.getLong(3)).atZone(java.time.ZoneId.systemDefault())
+                sb.append("  ").append(fmt.format(start)).append(if (c.getInt(5) == 1) " (all-day)" else "")
+                    .append("  ").append(c.getString(2)).append("  cal #").append(c.getLong(1))
+                    .append(if (c.getInt(4) == 1) "  DELETED" else "").append('\n')
+            }
+        }
+        return sb.toString()
     }
 
     /** Removes everything this app has added to the calendar (for a clean rebuild). */

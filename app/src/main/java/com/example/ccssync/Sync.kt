@@ -265,6 +265,11 @@ object Diagnostics {
     fun bundle(c: Context): String {
         val sb = StringBuilder("CCS Calendar Sync troubleshooting\n\nRECENT ACTIVITY\n")
         Prefs.log(c).forEach { sb.append(it).append('\n') }
+        try {
+            sb.append('\n').append(CalendarStore.describeAppEvents(c))
+        } catch (e: Exception) {
+            sb.append("\n(couldn't list calendar events: ").append(e.message).append(")\n")
+        }
         val files = java.io.File(c.filesDir, "diag").listFiles()?.sortedByDescending { it.lastModified() }?.take(10)
         files?.forEach { f -> sb.append("\n===== ").append(f.name).append(" =====\n").append(f.readText()) }
         if (files.isNullOrEmpty()) sb.append("\n(no screenshot readings saved yet)\n")
