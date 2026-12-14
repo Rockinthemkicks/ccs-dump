@@ -11,8 +11,20 @@ android {
         applicationId = "com.example.ccssync"
         minSdk = 29
         targetSdk = 34
-        versionCode = 13
-        versionName = "3.1"
+        versionCode = 14
+        versionName = "3.2"
+    }
+
+    // One fixed debug key for every build, so a new APK installs over the old
+    // one. (GitHub's runners otherwise make a new random key each time, and
+    // Android refuses the update.) A debug key only; it protects nothing.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     compileOptions {
