@@ -1,0 +1,353 @@
+package com.rockinthemkicks.ccswatcher
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityService.ScreenshotResult
+import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Watches the "1 - 4 of 4 Search Results" line in CCS and alerts when the total changes.
+ *
+ * Read-only: it never taps or types, and the app has no internet access.
+ *
+ * Finding CCS: the Snapshot button learns which app is CCS (the app in front that shows the
+ * results line). It doesn't learn on its own, so a chat or note that happens to contain
+ * "of 4 Search Results" can't be mistaken for CCS.
+ *
+ * Reading: first the screen text Android exposes. CCS is a web page inside an app and may not
+ * expose its text; then it falls back to a screen capture read on the phone (no upload).
+ *
+ * No false alarms: a new number must be read twice in a row, at least 0.8 s apart, before it
+ * alerts. Screens without a results line (loading, other pages) are ignored.
+ */
+class WatcherService : AccessibilityService() {
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var alerter: Alerter
+    private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+
+    private var homePkg: String? = null
+    /** Last app that came to the front, from window events (backup for the window list). */
+    private var eventFront: String? = null
+
+    /** Last confirmed total; null until the first reading. */
+    var confirmed: Int? = null
+        private set
+    private var candidate: Int? = null
+    private var candidateSince = 0L
+    private var lastTreeRead = 0L
+    private var lastOcr = 0L
+    private var ocrBusy = false
+
+    // Shown on the app screen.
+    var events = 0L
+        private set
+    var front: String? = null
+        private set
+    var lastReading = "none yet"
+        private set
+
+    private val readSoon = Runnable { check(fromEvent = true) }
+    private val tick = object : Runnable {
+        override fun run() {
+            check(fromEvent = false)
+            main.postDelayed(this, TICK_MS)
+        }
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        alerter = Alerter(this)
+        homePkg = try {
+            packageManager.resolveActivity(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                PackageManager.MATCH_DEFAULT_ONLY
+            )?.activityInfo?.packageName
+        } catch (e: Exception) { null }
+        instance = this
+        main.postDelayed(tick, TICK_MS)
+    }
+
+    override fun onAccessibilityEvent(e: AccessibilityEvent) {
+        events++
+        val pkg = e.packageName?.toString() ?: return
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !isOverlay(pkg)) {
+            eventFront = pkg
+        }
+        val ccs = Prefs.ccsPackage(this) ?: return
+        if (pkg != ccs) return
+        // Read once the page has been quiet briefly.
+        main.removeCallbacks(readSoon)
+        main.postDelayed(readSoon, SETTLE_MS)
+    }
+
+    // ---- Watching ----
+
+    private fun check(fromEvent: Boolean) {
+        val ccs = Prefs.ccsPackage(this)
+        val fg = foregroundApp()
+        front = fg
+        if (ccs == null || fg != ccs) { candidate = null; return }
+
+        val now = SystemClock.uptimeMillis()
+        if (now - lastTreeRead < MIN_GAP_MS) return
+        lastTreeRead = now
+        val total = readTree(ccs)
+        if (total != null) {
+            lastReading = "$total (screen text) at ${clock()}"
+            decide(total, now)
+            return
+        }
+        // The page didn't expose the line as text. Fall back to a screen capture,
+        // driven only by the timer so it runs at a steady, limited rate.
+        if (fromEvent || ocrBusy || now - lastOcr < OCR_GAP_MS) return
+        lastOcr = now
+        ocrBusy = true
+        ocrScreen { text ->
+            ocrBusy = false
+            val t = text?.let { findTotalIn(it) }
+            if (t != null && foregroundApp() == ccs) {
+                lastReading = "$t (screen capture) at ${clock()}"
+                decide(t, SystemClock.uptimeMillis())
+            }
+        }
+    }
+
+    private fun decide(total: Int, now: Long) {
+        val base = confirmed
+        if (base == null) { confirmed = total; return } // first reading is the starting point
+        if (total == base) { candidate = null; return }
+        if (candidate != total) {
+            candidate = total
+            candidateSince = now
+            main.postDelayed(readSoon, CONFIRM_MS + 50)
+            return
+        }
+        if (now - candidateSince < CONFIRM_MS) {
+            main.postDelayed(readSoon, CONFIRM_MS - (now - candidateSince) + 50)
+            return
+        }
+        confirmed = total
+        candidate = null
+        Prefs.recordAlert(this, "$base → $total at ${clock()}")
+        alerter.alert(base, total)
+    }
+
+    /** The app in front: from the window list, then the active window, then window events. */
+    private fun foregroundApp(): String? {
+        val ws = try { windows } catch (e: Exception) { emptyList<AccessibilityWindowInfo>() }
+        val apps = ws.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        val w = apps.firstOrNull { it.isFocused } ?: apps.firstOrNull { it.isActive } ?: apps.firstOrNull()
+        val pkg = w?.root?.packageName?.toString()
+            ?: rootInActiveWindow?.packageName?.toString()
+        return if (pkg != null && !isOverlay(pkg)) pkg else eventFront
+    }
+
+    /** Reads the results total from every window belonging to [pkg]. */
+    private fun readTree(pkg: String): Int? {
+        val ws = try { windows } catch (e: Exception) { emptyList<AccessibilityWindowInfo>() }
+        for (w in ws) {
+            val r = w.root ?: continue
+            if (r.packageName?.toString() != pkg) continue
+            val t = findTotal(r)
+            if (t != null) return t
+        }
+        val r = rootInActiveWindow ?: return null
+        return if (r.packageName?.toString() == pkg) findTotal(r) else null
+    }
+
+    private fun ocrScreen(done: (String?) -> Unit) {
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    val hb = result.hardwareBuffer
+                    val bmp: Bitmap? = try {
+                        Bitmap.wrapHardwareBuffer(hb, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
+                    } catch (e: Exception) {
+                        null
+                    } finally {
+                        hb.close()
+                    }
+                    if (bmp == null) { done(null); return }
+                    recognizer.process(InputImage.fromBitmap(bmp, 0))
+                        .addOnSuccessListener { done(it.text) }
+                        .addOnFailureListener { done(null) }
+                }
+
+                override fun onFailure(errorCode: Int) { done(null) }
+            })
+        } catch (e: Exception) {
+            done(null)
+        }
+    }
+
+    // ---- Snapshot (finds and learns CCS) ----
+
+    fun snapshotIn(delayMs: Long) {
+        Prefs.setSnapshot(this, "Waiting ${delayMs / 1000} s. Switch to CCS with the search results showing.")
+        main.postDelayed({ takeSnapshot() }, delayMs)
+    }
+
+    private fun takeSnapshot() {
+        alerter.blip()
+        val sb = StringBuilder()
+        val fg = foregroundApp()
+        sb.append("Taken at ${clock()}\nApp in front: ${fg ?: "unknown"}\n")
+        val ws = try { windows } catch (e: Exception) { emptyList<AccessibilityWindowInfo>() }
+        sb.append("${ws.size} windows:\n")
+        var foundPkg: String? = null
+        var foundTotal: Int? = null
+        for (w in ws) {
+            val r = w.root
+            val pkg = r?.packageName?.toString() ?: "?"
+            val texts = if (r != null) collectText(r) else emptyList()
+            sb.append("• $pkg (${typeName(w.type)}${if (w.isFocused) ", focused" else ""}): ")
+                .append("${texts.size} texts ")
+                .append(texts.joinToString(" | ").take(200))
+                .append('\n')
+            if (r != null && foundPkg == null && isCandidate(pkg)) {
+                val t = findTotal(r)
+                if (t != null) { foundPkg = pkg; foundTotal = t }
+            }
+        }
+        if (foundPkg == null) {
+            val r = rootInActiveWindow
+            val pkg = r?.packageName?.toString()
+            if (r != null && pkg != null && isCandidate(pkg)) {
+                val t = findTotal(r)
+                if (t != null) { foundPkg = pkg; foundTotal = t }
+            }
+        }
+        if (foundPkg != null && foundTotal != null) {
+            learn(sb, foundPkg, foundTotal, "screen text")
+            return
+        }
+        if (fg == null || !isCandidate(fg)) {
+            sb.append("\nCCS wasn't in front, so there was nothing to read. Tap Snapshot again and switch to CCS within 10 seconds.")
+            Prefs.setSnapshot(this, sb.toString())
+            return
+        }
+        sb.append("\nNo results line in the screen text; trying a screen capture…\n")
+        Prefs.setSnapshot(this, sb.toString())
+        ocrScreen { text ->
+            if (text == null) {
+                sb.append("Screen capture failed.")
+                Prefs.setSnapshot(this, sb.toString())
+                return@ocrScreen
+            }
+            sb.append("Capture read: ").append(text.replace('\n', ' ').take(250)).append('\n')
+            val t = findTotalIn(text)
+            if (t != null) learn(sb, fg, t, "screen capture")
+            else {
+                sb.append("\nNo \"of N Search Results\" line found. Make sure CCS is showing search results, then try again.")
+                Prefs.setSnapshot(this, sb.toString())
+            }
+        }
+    }
+
+    private fun learn(sb: StringBuilder, pkg: String, total: Int, how: String) {
+        Prefs.setCcsPackage(this, pkg)
+        confirmed = total
+        candidate = null
+        lastReading = "$total ($how) at ${clock()}"
+        sb.append("\n✓ Found \"of $total Search Results\" in $pkg using $how. ")
+            .append("The watcher now watches this app and alerts when $total changes.")
+        Prefs.setSnapshot(this, sb.toString())
+    }
+
+    fun forgetCcs() {
+        Prefs.setCcsPackage(this, null)
+        confirmed = null
+        candidate = null
+        lastReading = "none yet"
+    }
+
+    fun testAlert() = alerter.alert(4, 5, test = true)
+
+    // ---- Helpers ----
+
+    private fun isOverlay(pkg: String) =
+        pkg == "com.android.systemui" || pkg.contains("inputmethod") ||
+            pkg.contains("input_mi") || pkg.contains("keyboard")
+
+    private fun isHome(pkg: String) =
+        pkg == homePkg || pkg == "com.miui.home" || pkg.contains("launcher")
+
+    /** Could this app be CCS? (not the status bar, keyboard, home screen or this app) */
+    private fun isCandidate(pkg: String) = pkg != packageName && !isOverlay(pkg) && !isHome(pkg)
+
+    private fun typeName(t: Int) = when (t) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> "app"
+        AccessibilityWindowInfo.TYPE_SYSTEM -> "system"
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "keyboard"
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "overlay"
+        else -> "other"
+    }
+
+    private fun clock() = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+
+    override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        main.removeCallbacksAndMessages(null)
+        if (::alerter.isInitialized) alerter.shutdown()
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val SETTLE_MS = 250L
+        private const val TICK_MS = 700L
+        private const val MIN_GAP_MS = 200L
+        private const val OCR_GAP_MS = 1200L
+        private const val CONFIRM_MS = 800L
+        private const val MAX_NODES = 3000
+
+        /** "1 - 4 of 4 Search Results" (also "0 of 0 Search Results"); group 1 is the total. */
+        private val RESULTS = Regex("""of\s*(\d+)\s*Search\s*Results""", RegexOption.IGNORE_CASE)
+
+        @Volatile var instance: WatcherService? = null
+
+        fun findTotalIn(text: String): Int? =
+            RESULTS.find(text.replace('\n', ' '))?.groupValues?.get(1)?.toIntOrNull()
+
+        /** All text on a screen, in screen order. */
+        fun collectText(root: AccessibilityNodeInfo): List<String> {
+            val parts = ArrayList<String>()
+            val stack = ArrayDeque<AccessibilityNodeInfo>()
+            stack.addLast(root)
+            var seen = 0
+            while (stack.isNotEmpty() && seen < MAX_NODES) {
+                val n = stack.removeLast()
+                seen++
+                n.text?.let { if (it.isNotBlank()) parts.add(it.toString()) }
+                n.contentDescription?.let { if (it.isNotBlank()) parts.add(it.toString()) }
+                for (i in n.childCount - 1 downTo 0) n.getChild(i)?.let { stack.addLast(it) }
+            }
+            return parts
+        }
+
+        fun findTotal(root: AccessibilityNodeInfo): Int? {
+            val parts = collectText(root)
+            // Usually one piece of text holds the whole line.
+            for (p in parts) findTotalIn(p)?.let { return it }
+            // Line split across several pieces ("1 - 4 of 4" + "Search Results").
+            return findTotalIn(parts.joinToString(" "))
+        }
+    }
+}
