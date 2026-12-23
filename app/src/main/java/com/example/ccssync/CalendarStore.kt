@@ -182,7 +182,7 @@ object CalendarStore {
 
     /**
      * A CCS month screenshot shows every trip you have on the days it covers.
-     * Removes trips this app added that start on those days but aren't shown
+     * Removes trips this app added that start in that month but aren't shown
      * (dropped, traded, a trip you only looked at, or a misread leftover).
      * Look-alike codes count as shown (F9AH8D read as FOAH8D). Returns the
      * removed trip codes; `unseen` is kept for compatibility and stays empty.
@@ -206,8 +206,8 @@ object CalendarStore {
                 java.time.Instant.ofEpochMilli(it.start)
                     .atZone(if (it.allDay) java.time.ZoneOffset.UTC else zone).toLocalDate()
             }
-            // Only trips that start on a day this screenshot shows.
-            if (startDay.isBefore(first) || startDay.isAfter(last)) continue
+            // Only trips that start in this screenshot's own month.
+            if (!view.covers(startDay)) continue
             for (e in evs) context.contentResolver.delete(ContentUris.withAppendedId(Events.CONTENT_URI, e.id), null, null)
             removed.add(code)
         }
@@ -238,7 +238,8 @@ object CalendarStore {
             "${Events.TITLE} LIKE '\u2708%' OR ${Events.DESCRIPTION} LIKE '%[ccs-sync:%'", null, "${Events.DTSTART} ASC"
         )?.use { c ->
             while (c.moveToNext()) {
-                val start = java.time.Instant.ofEpochMilli(c.getLong(3)).atZone(java.time.ZoneId.systemDefault())
+                val start = java.time.Instant.ofEpochMilli(c.getLong(3))
+                    .atZone(if (c.getInt(5) == 1) java.time.ZoneOffset.UTC else java.time.ZoneId.systemDefault())
                 sb.append("  ").append(fmt.format(start)).append(if (c.getInt(5) == 1) " (all-day)" else "")
                     .append("  ").append(c.getString(2)).append("  cal #").append(c.getLong(1))
                     .append(if (c.getInt(4) == 1) "  DELETED" else "").append('\n')

@@ -37,10 +37,14 @@ object Prefs {
     }
     fun setLastSeen(c: Context, s: Long) = p(c).edit().putLong("lastSeen", s).apply()
 
+    /** Screenshots that failed to process, as "id|shot time|tries": tried again on later checks. */
+    fun retries(c: Context): List<String> = p(c).getString("retries", "")!!.split('\n').filter { it.isNotBlank() }
+    fun setRetries(c: Context, r: List<String>) = p(c).edit().putString("retries", r.takeLast(30).joinToString("\n")).apply()
+
     fun log(c: Context): List<String> = p(c).getString("log", "")!!.split('\n').filter { it.isNotBlank() }
     fun addLog(c: Context, line: String) {
         val stamp = java.text.SimpleDateFormat("MMM d HH:mm", Locale.US).format(java.util.Date())
-        val lines = (listOf("$stamp  $line") + log(c)).take(20)
+        val lines = (listOf("$stamp  $line") + log(c)).take(80)
         p(c).edit().putString("log", lines.joinToString("\n")).apply()
     }
 }
@@ -205,10 +209,26 @@ object Sync {
      * otherwise they're read and ignored unless they're a CCS trip page.
      */
     fun scanNew(c: Context, notify: Boolean, sinceSeconds: Long? = null, deferMonth: Boolean = false): List<Outcome> = synchronized(lock) {
-        if (!hasPhotoPermission(c)) return emptyList()
+        // Without access, leave the bookmark alone so nothing is skipped.
+        if (!hasPhotoPermission(c) || !hasCalendarPermission(c)) return emptyList()
         val since = sinceSeconds ?: Prefs.lastSeen(c)
         val results = ArrayList<Outcome>()
         var newest = since
+        val failed = ArrayList<String>()
+
+        // Screenshots that failed earlier get another go (a wider re-read covers them anyway).
+        val pending = Prefs.retries(c)
+        if (sinceSeconds != null) failed.addAll(pending)
+        else for (r in pending) {
+            val parts = r.split('|')
+            val id = parts.getOrNull(0)?.toLongOrNull() ?: continue
+            val shot = parts.getOrNull(1)?.toLongOrNull() ?: continue
+            val tries = parts.getOrNull(2)?.toIntOrNull() ?: continue
+            val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+            val o = processImage(c, uri, notify, shot, deferMonth)
+            results.add(o)
+            if (o is Outcome.Failed && tries < 5) failed.add("$id|$shot|${tries + 1}")
+        }
 
         val proj = arrayOf(
             MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME,
@@ -230,9 +250,16 @@ object Sync {
                 if (!isCandidate(name, path)) continue
                 val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
                 val shot = if (taken > 0) taken else added * 1000
-                results.add(processImage(c, uri, notify, shot, deferMonth))
+                val o = processImage(c, uri, notify, shot, deferMonth)
+                results.add(o)
+                failed.removeAll { it.startsWith("$id|") }
+                if (o is Outcome.Failed) {
+                    failed.add("$id|$shot|1")
+                    Prefs.addLog(c, "A screenshot failed and will be tried again: ${o.message}")
+                }
             }
         }
+        Prefs.setRetries(c, failed)
         if (sinceSeconds == null || newest > Prefs.lastSeen(c)) Prefs.setLastSeen(c, maxOf(newest, Prefs.lastSeen(c)))
         results
     }

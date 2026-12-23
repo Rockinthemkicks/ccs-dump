@@ -100,7 +100,7 @@ public final class TripParser {
     private static final Pattern TIME = Pattern.compile("^(\\d{1,2})[:.](\\d{2})[A-Za-z]?$");
     private static final Pattern DATE = Pattern.compile("(\\d{1,2})/(\\d{1,2})/(\\d{2,4})");
     private static final Pattern HEADER = Pattern.compile(
-        "\\b([A-Z0-9]{4,8})\\s*[-–—]\\s*(\\d{1,2})/(\\d{1,2})/(\\d{2,4})");
+        "\\b([A-Z0-9]{4,8})\\s*(?:\\s[O0]\\s*)?[-–—]\\s*(\\d{1,2})/(\\d{1,2})/(\\d{2,4})");
     private static final Pattern FLIGHT_JOINED = Pattern.compile("^UA(\\d{1,4})$");
     private static final Pattern DIGITS = Pattern.compile("^\\d{1,4}$");
     private static final Pattern DAY = Pattern.compile("^\\d{1,2}$");
@@ -130,6 +130,7 @@ public final class TripParser {
         String fromRaw, toRaw;
         double depX = -1, arrX = -1; // where the times sit, to line up the airport codes
         Integer dayOfMonth;
+        Duration block;              // "Flight 03:58" at the right of the segment
         double y;
     }
 
@@ -267,6 +268,16 @@ public final class TripParser {
                 leg.toRaw = airportish(codes.get(1).text);
             }
 
+            // Flight time, on the line under "Flight" at the right.
+            for (int j = i + 1; j < rows.size() && j <= i + 2 && leg.block == null; j++) {
+                Row below = rows.get(j);
+                if (flightNumber(below.words) != null || countMidTimes(below.words, W) >= 2) break;
+                for (Word w : below.words) {
+                    LocalTime t = w.cx() > W * 0.68 && w.cx() < W * 0.79 ? time(w.text) : null;
+                    if (t != null) leg.block = Duration.ofMinutes(t.toSecondOfDay() / 60);
+                }
+            }
+
             // Day-of-month badge at the far left ("06").
             double h = r.bottom - r.top;
             Word best = null;
@@ -382,6 +393,7 @@ public final class TripParser {
 
         // Turn local clock times into real moments.
         ZonedDateTime prevEnd = null;
+        ZoneId prevZone = null; // where the previous flight landed
         int legIndex = 0;
         for (int di = 0; di < duties.size(); di++) {
             RawDuty rd = duties.get(di);
@@ -390,7 +402,7 @@ public final class TripParser {
 
             RawLeg first = rd.legs.get(0);
             String firstFrom = from[legIndex];
-            ZoneId firstZone = zone(firstFrom, airports, trip);
+            ZoneId firstZone = firstFrom == null && prevZone != null ? prevZone : zone(firstFrom, airports, trip);
             LocalTime firstDep = time(first.depTime);
 
             LocalDate date = rd.date;
@@ -433,12 +445,30 @@ public final class TripParser {
 
                 LocalTime dep = time(rl.depTime);
                 LocalTime arr = time(rl.arrTime);
-                if (dep == null || arr == null || leg.from == null || leg.to == null) {
-                    trip.warnings.add("Skipped " + rl.flight + ": couldn't read its times or airports");
+                if (dep == null || arr == null) {
+                    trip.warnings.add("Skipped " + rl.flight + ": couldn't read its times");
+                    prevZone = leg.to == null ? null : zone(leg.to, airports, trip);
                     continue;
                 }
-                ZoneId zFrom = zone(leg.from, airports, trip);
-                ZoneId zTo = zone(leg.to, airports, trip);
+                // An unreadable airport must not drop the flight (that can lose a whole
+                // day): keep it as "???" and work out its time zone from the flight time.
+                if (leg.from == null || leg.to == null) {
+                    trip.warnings.add("Couldn't read an airport on " + rl.flight + " (shown as ???)");
+                }
+                ZoneId zFrom = leg.from != null ? zone(leg.from, airports, trip)
+                    : prevZone != null ? prevZone : null;
+                ZoneId zTo = leg.to != null ? zone(leg.to, airports, trip) : null;
+                if (zFrom == null) {
+                    ZoneId z = zTo == null ? null : zoneFromBlock(duty.report.toLocalDate(), arr, zTo, dep, rl.block, -1);
+                    zFrom = z != null ? z : zTo != null ? zTo : firstZone;
+                }
+                if (zTo == null) {
+                    ZoneId z = zoneFromBlock(duty.report.toLocalDate(), dep, zFrom, arr, rl.block, 1);
+                    zTo = z != null ? z : zFrom;
+                }
+                if (leg.from == null) leg.from = UNREAD;
+                if (leg.to == null) leg.to = UNREAD;
+                prevZone = zTo;
 
                 // The flight leaves after the report (or the previous arrival).
                 // The small date bubble beside it is often misread ("24" as "22",
@@ -474,6 +504,27 @@ public final class TripParser {
     }
 
     // ----------------------------------------------------------- helpers
+
+    /** Shown in place of an airport code that couldn't be read. */
+    static final String UNREAD = "???";
+
+    /**
+     * The UTC offset of an unreadable airport, from the clock time at the known
+     * end, the flight time, and the clock time at the unknown end.
+     * @param direction 1 if the unknown end is the arrival, -1 if the departure
+     */
+    private static ZoneId zoneFromBlock(LocalDate date, LocalTime known, ZoneId knownZone, LocalTime unknown,
+                                        Duration block, int direction) {
+        if (block == null || block.isZero()) return null;
+        ZonedDateTime other = ZonedDateTime.of(date, known, knownZone).plus(block.multipliedBy(direction))
+            .withZoneSameInstant(java.time.ZoneOffset.UTC);
+        int min = unknown.toSecondOfDay() / 60 - other.toLocalTime().toSecondOfDay() / 60;
+        if (min % 30 != 0) return null; // a time was misread
+        while (min < -11 * 60) min += 24 * 60;
+        while (min > 13 * 60) min -= 24 * 60;
+        int abs = Math.abs(min);
+        return ZoneId.of(String.format(Locale.US, "GMT%s%02d:%02d", min < 0 ? "-" : "+", abs / 60, abs % 60));
+    }
 
     private static List<Row> groupRows(List<Word> words) {
         List<Word> sorted = new ArrayList<>(words);
@@ -698,6 +749,17 @@ public final class TripParser {
         public final Set<LocalDate> daysWithCode = new HashSet<>();
         /** First and last day the screenshot's grid shows (it includes a few days of the months around it). */
         public LocalDate firstDay, lastDay;
+
+        /**
+         * True if a trip starting on this day must appear in this screenshot. CCS
+         * doesn't write trip codes in the greyed-out days of the months around it,
+         * so those days say nothing: only the month itself counts.
+         */
+        public boolean covers(LocalDate day) {
+            return java.time.YearMonth.from(day).equals(month)
+                && (firstDay == null || !day.isBefore(firstDay))
+                && (lastDay == null || !day.isAfter(lastDay));
+        }
 
         /** True if CCS shows this trip code (allowing O/0 and 9/O-style misreads). */
         public boolean shows(String code) {
