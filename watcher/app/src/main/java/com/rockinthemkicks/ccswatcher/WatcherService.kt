@@ -6,6 +6,7 @@ import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -30,7 +31,8 @@ import java.util.Locale
  * "of 4 Search Results" can't be mistaken for CCS.
  *
  * Reading: first the screen text Android exposes. CCS is a web page inside an app and may not
- * expose its text; then it falls back to a screen capture read on the phone (no upload).
+ * expose its text, or may keep exposing an old number, so a screen capture read on the phone
+ * (no upload) backs it up and double-checks it. See ChangeDetector.
  *
  * No false alarms: a new number must be read twice in a row, at least 0.8 s apart, before it
  * alerts. Screens without a results line (loading, other pages) are ignored.
@@ -45,11 +47,9 @@ class WatcherService : AccessibilityService() {
     /** Last app that came to the front, from window events (backup for the window list). */
     private var eventFront: String? = null
 
-    /** Last confirmed total; null until the first reading. */
-    var confirmed: Int? = null
-        private set
-    private var candidate: Int? = null
-    private var candidateSince = 0L
+    private val detector = ChangeDetector(CONFIRM_MS)
+    val confirmed: Int? get() = detector.confirmed
+    val textStale: Boolean get() = detector.textStale
     private var lastTreeRead = 0L
     private var lastOcr = 0L
     private var ocrBusy = false
@@ -60,6 +60,8 @@ class WatcherService : AccessibilityService() {
     var front: String? = null
         private set
     var lastReading = "none yet"
+        private set
+    var lastCapture = "none yet"
         private set
 
     private val readSoon = Runnable { check(fromEvent = true) }
@@ -102,50 +104,49 @@ class WatcherService : AccessibilityService() {
         val ccs = Prefs.ccsPackage(this)
         val fg = foregroundApp()
         front = fg
-        if (ccs == null || fg != ccs) { candidate = null; return }
+        if (ccs == null || fg != ccs) { detector.pause(); return }
 
         val now = SystemClock.uptimeMillis()
         if (now - lastTreeRead < MIN_GAP_MS) return
         lastTreeRead = now
         val total = readTree(ccs)
         if (total != null) {
-            lastReading = "$total (screen text) at ${clock()}"
-            decide(total, now)
-            return
+            if (!detector.textStale) lastReading = "$total (screen text) at ${clock()}"
+            report(detector.onText(total, now))
+            if (detector.pending) {
+                main.removeCallbacks(readSoon)
+                main.postDelayed(readSoon, CONFIRM_MS + 50)
+            }
+        } else {
+            detector.onNoText()
         }
-        // The page didn't expose the line as text. Fall back to a screen capture,
-        // driven only by the timer so it runs at a steady, limited rate.
-        if (fromEvent || ocrBusy || now - lastOcr < OCR_GAP_MS) return
+
+        // Captures run off the timer only, so their rate stays steady: often when they are the
+        // only trustworthy source, less often when just double-checking the screen text.
+        if (fromEvent) return
+        val gap = if (total == null || detector.textStale) OCR_GAP_MS else OCR_CHECK_GAP_MS
+        if (now - lastOcr < (if (ocrBusy) OCR_TIMEOUT_MS else gap)) return
         lastOcr = now
         ocrBusy = true
         ocrScreen { text ->
             ocrBusy = false
             val t = text?.let { findTotalIn(it) }
+            lastCapture = when {
+                text == null -> captureError
+                t == null -> "no results line seen"
+                else -> "$t"
+            } + " at ${clock()}"
             if (t != null && foregroundApp() == ccs) {
-                lastReading = "$t (screen capture) at ${clock()}"
-                decide(t, SystemClock.uptimeMillis())
+                report(detector.onCapture(t, SystemClock.uptimeMillis()))
+                if (total == null || detector.textStale) lastReading = "$t (screen capture) at ${clock()}"
             }
         }
     }
 
-    private fun decide(total: Int, now: Long) {
-        val base = confirmed
-        if (base == null) { confirmed = total; return } // first reading is the starting point
-        if (total == base) { candidate = null; return }
-        if (candidate != total) {
-            candidate = total
-            candidateSince = now
-            main.postDelayed(readSoon, CONFIRM_MS + 50)
-            return
-        }
-        if (now - candidateSince < CONFIRM_MS) {
-            main.postDelayed(readSoon, CONFIRM_MS - (now - candidateSince) + 50)
-            return
-        }
-        confirmed = total
-        candidate = null
-        Prefs.recordAlert(this, "$base → $total at ${clock()}")
-        alerter.alert(base, total)
+    private fun report(change: Pair<Int, Int>?) {
+        val (from, to) = change ?: return
+        Prefs.recordAlert(this, "$from → $to at ${clock()}")
+        alerter.alert(from, to)
     }
 
     /** The app in front: from the window list, then the active window, then window events. */
@@ -160,6 +161,9 @@ class WatcherService : AccessibilityService() {
 
     /** Reads the results total from every window belonging to [pkg]. */
     private fun readTree(pkg: String): Int? {
+        // Android keeps a copy of the screen text and only updates it when the app announces a
+        // change, which web pages don't do reliably. Drop the copy so this reads the live text.
+        if (Build.VERSION.SDK_INT >= 33) clearCache()
         val ws = try { windows } catch (e: Exception) { emptyList<AccessibilityWindowInfo>() }
         for (w in ws) {
             val r = w.root ?: continue
@@ -170,6 +174,8 @@ class WatcherService : AccessibilityService() {
         val r = rootInActiveWindow ?: return null
         return if (r.packageName?.toString() == pkg) findTotal(r) else null
     }
+
+    private var captureError = "failed"
 
     private fun ocrScreen(done: (String?) -> Unit) {
         try {
@@ -189,7 +195,10 @@ class WatcherService : AccessibilityService() {
                         .addOnFailureListener { done(null) }
                 }
 
-                override fun onFailure(errorCode: Int) { done(null) }
+                override fun onFailure(errorCode: Int) {
+                    captureError = "failed (code $errorCode)"
+                    done(null)
+                }
             })
         } catch (e: Exception) {
             done(null)
@@ -262,8 +271,7 @@ class WatcherService : AccessibilityService() {
 
     private fun learn(sb: StringBuilder, pkg: String, total: Int, how: String) {
         Prefs.setCcsPackage(this, pkg)
-        confirmed = total
-        candidate = null
+        detector.reset(total)
         lastReading = "$total ($how) at ${clock()}"
         sb.append("\n✓ Found \"of $total Search Results\" in $pkg using $how. ")
             .append("The watcher now watches this app and alerts when $total changes.")
@@ -272,8 +280,7 @@ class WatcherService : AccessibilityService() {
 
     fun forgetCcs() {
         Prefs.setCcsPackage(this, null)
-        confirmed = null
-        candidate = null
+        detector.reset(null)
         lastReading = "none yet"
     }
 
@@ -315,11 +322,13 @@ class WatcherService : AccessibilityService() {
         private const val TICK_MS = 700L
         private const val MIN_GAP_MS = 200L
         private const val OCR_GAP_MS = 1200L
+        private const val OCR_CHECK_GAP_MS = 2000L
+        private const val OCR_TIMEOUT_MS = 10_000L
         private const val CONFIRM_MS = 800L
         private const val MAX_NODES = 3000
 
         /** "1 - 4 of 4 Search Results" (also "0 of 0 Search Results"); group 1 is the total. */
-        private val RESULTS = Regex("""of\s*(\d+)\s*Search\s*Results""", RegexOption.IGNORE_CASE)
+        private val RESULTS = Regex("""of\s*(\d+)\s*Search\s*Results?""", RegexOption.IGNORE_CASE)
 
         @Volatile var instance: WatcherService? = null
 
@@ -327,7 +336,7 @@ class WatcherService : AccessibilityService() {
             RESULTS.find(text.replace('\n', ' '))?.groupValues?.get(1)?.toIntOrNull()
 
         /** All text on a screen, in screen order. */
-        fun collectText(root: AccessibilityNodeInfo): List<String> {
+        fun collectText(root: AccessibilityNodeInfo, visibleOnly: Boolean = false): List<String> {
             val parts = ArrayList<String>()
             val stack = ArrayDeque<AccessibilityNodeInfo>()
             stack.addLast(root)
@@ -335,6 +344,7 @@ class WatcherService : AccessibilityService() {
             while (stack.isNotEmpty() && seen < MAX_NODES) {
                 val n = stack.removeLast()
                 seen++
+                if (visibleOnly && !n.isVisibleToUser) continue
                 n.text?.let { if (it.isNotBlank()) parts.add(it.toString()) }
                 n.contentDescription?.let { if (it.isNotBlank()) parts.add(it.toString()) }
                 for (i in n.childCount - 1 downTo 0) n.getChild(i)?.let { stack.addLast(it) }
@@ -343,7 +353,12 @@ class WatcherService : AccessibilityService() {
         }
 
         fun findTotal(root: AccessibilityNodeInfo): Int? {
-            val parts = collectText(root)
+            // Prefer what's visible: the page can keep an earlier search's line hidden.
+            return findTotalInParts(collectText(root, visibleOnly = true))
+                ?: findTotalInParts(collectText(root))
+        }
+
+        private fun findTotalInParts(parts: List<String>): Int? {
             // Usually one piece of text holds the whole line.
             for (p in parts) findTotalIn(p)?.let { return it }
             // Line split across several pieces ("1 - 4 of 4" + "Search Results").

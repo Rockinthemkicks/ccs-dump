@@ -124,6 +124,8 @@ class MainActivity : Activity() {
                 append("Watching now: ${if (ccs != null && s.front == ccs) "yes" else "no (CCS isn't in front)"}\n")
                 append("Current total: ${s.confirmed ?: "–"}\n")
                 append("Last reading: ${s.lastReading}\n")
+                append("Last screen capture: ${s.lastCapture}\n")
+                if (s.textStale) append("CCS's page text is out of date, so using screen captures.\n")
             }
             append("Alerts fired: ${Prefs.alertCount(this@MainActivity)}")
             append(" (last: ${Prefs.lastAlert(this@MainActivity) ?: "never"})\n")
