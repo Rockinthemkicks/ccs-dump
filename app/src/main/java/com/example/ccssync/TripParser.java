@@ -752,13 +752,12 @@ public final class TripParser {
 
         /**
          * True if a trip starting on this day must appear in this screenshot. CCS
-         * doesn't write trip codes in the greyed-out days of the months around it,
-         * so those days say nothing: only the month itself counts.
+         * also shows trips on the days of the months around it (D0863 on Nov 30 in
+         * the December page), so every day in the grid counts.
          */
         public boolean covers(LocalDate day) {
-            return java.time.YearMonth.from(day).equals(month)
-                && (firstDay == null || !day.isBefore(firstDay))
-                && (lastDay == null || !day.isAfter(lastDay));
+            return !day.isBefore(firstDay != null ? firstDay : month.atDay(1))
+                && !day.isAfter(lastDay != null ? lastDay : month.atEndOfMonth());
         }
 
         /** True if CCS shows this trip code (allowing O/0 and 9/O-style misreads). */

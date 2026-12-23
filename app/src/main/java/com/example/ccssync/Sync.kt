@@ -93,7 +93,7 @@ object Sync {
             if (deferMonth) return Outcome.MonthDeferred(view.month, uri, shotMillis)
             val unseen = ArrayList<String>()
             val removed = try {
-                CalendarStore.removeTripsMissing(c, view, unseen)
+                CalendarStore.removeTripsMissing(c, view, shotMillis, unseen)
             } catch (e: Exception) {
                 return Outcome.Failed("Couldn't update the calendar: ${e.message}")
             }
@@ -197,9 +197,10 @@ object Sync {
             sinceSeconds = System.currentTimeMillis() / 1000 - days * 24L * 3600, deferMonth = true))
         val months = results.filterIsInstance<Outcome.MonthDeferred>()
         results.removeAll(months)
-        for (m in months.groupBy { it.month }.values.map { g -> g.maxBy { it.shot } }) {
+        for (m in months.groupBy { it.month }.values.map { g -> g.maxBy { it.shot } }.sortedBy { it.shot }) {
             results.add(processImage(c, m.uri, notify = false, shotMillis = m.shot))
         }
+        GoogleUpload.push(c)
         removed to results
     }
 
@@ -261,6 +262,7 @@ object Sync {
         }
         Prefs.setRetries(c, failed)
         if (sinceSeconds == null || newest > Prefs.lastSeen(c)) Prefs.setLastSeen(c, maxOf(newest, Prefs.lastSeen(c)))
+        if (!deferMonth) GoogleUpload.push(c)
         results
     }
 
@@ -308,7 +310,7 @@ object Diagnostics {
         val sb = StringBuilder("CCS Calendar Sync troubleshooting\n\nRECENT ACTIVITY\n")
         Prefs.log(c).forEach { sb.append(it).append('\n') }
         try {
-            sb.append('\n').append(CalendarStore.describeAppEvents(c))
+            sb.append('\n').append(GoogleUpload.status(c)).append("\n\n").append(CalendarStore.describeAppEvents(c))
         } catch (e: Exception) {
             sb.append("\n(couldn't list calendar events: ").append(e.message).append(")\n")
         }

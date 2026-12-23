@@ -182,12 +182,13 @@ object CalendarStore {
 
     /**
      * A CCS month screenshot shows every trip you have on the days it covers.
-     * Removes trips this app added that start in that month but aren't shown
+     * Removes trips this app added that start on those days but aren't shown
      * (dropped, traded, a trip you only looked at, or a misread leftover).
+     * A trip screenshotted after the month page is kept: that page is out of date for it.
      * Look-alike codes count as shown (F9AH8D read as FOAH8D). Returns the
      * removed trip codes; `unseen` is kept for compatibility and stays empty.
      */
-    fun removeTripsMissing(context: Context, view: TripParser.MonthView, unseen: MutableList<String>): List<String> {
+    fun removeTripsMissing(context: Context, view: TripParser.MonthView, shotMillis: Long, unseen: MutableList<String>): List<String> {
         val zone = java.time.ZoneId.systemDefault()
         val first = view.firstDay ?: view.month.atDay(1)
         val last = view.lastDay ?: view.month.atEndOfMonth()
@@ -206,7 +207,8 @@ object CalendarStore {
                 java.time.Instant.ofEpochMilli(it.start)
                     .atZone(if (it.allDay) java.time.ZoneOffset.UTC else zone).toLocalDate()
             }
-            // Only trips that start in this screenshot's own month.
+            if (evs.any { it.shot > shotMillis }) continue
+            // Only trips that start on a day this screenshot shows.
             if (!view.covers(startDay)) continue
             for (e in evs) context.contentResolver.delete(ContentUris.withAppendedId(Events.CONTENT_URI, e.id), null, null)
             removed.add(code)

@@ -27,6 +27,7 @@ class MainActivity : Activity() {
     private lateinit var scanButton: Button
     private lateinit var rebuildButton: Button
     private lateinit var statusText: TextView
+    private lateinit var uploadText: TextView
     private lateinit var logText: TextView
     private var calendars: List<CalendarStore.Cal> = emptyList()
 
@@ -101,8 +102,14 @@ class MainActivity : Activity() {
             }
         })
 
+        col.addView(Button(this).apply {
+            text = "Send changes to Google Calendar now"
+            setOnClickListener { worker.execute { GoogleUpload.push(applicationContext); showUpload() } }
+        })
         statusText = text("")
         col.addView(statusText)
+        uploadText = text("")
+        col.addView(uploadText)
         col.addView(text("Recent activity", bold = true))
         logText = text("", 13f)
         col.addView(logText)
@@ -125,7 +132,20 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Shows whether Google has the changes; looks again shortly, since uploads take a moment. */
+    private fun showUpload() {
+        fun look() = worker.execute {
+            val s = GoogleUpload.status(applicationContext)
+            runOnUiThread { uploadText.text = s }
+        }
+        runOnUiThread {
+            look()
+            for (sec in listOf(5L, 15L, 40L)) uploadText.postDelayed({ if (!isDestroyed) look() }, sec * 1000)
+        }
+    }
+
     private fun refresh() {
+        showUpload()
         val photos = Sync.hasPhotoPermission(this)
         val cal = Sync.hasCalendarPermission(this)
         val notif = Build.VERSION.SDK_INT < 33 ||
@@ -225,6 +245,7 @@ class MainActivity : Activity() {
         worker.execute {
             val r = Sync.processImage(applicationContext, uri, notify = false,
                 shotMillis = Sync.shotTimeOf(applicationContext, uri))
+            GoogleUpload.push(applicationContext)
             runOnUiThread {
                 statusText.text = summarize(listOf(r))
                 refresh()
