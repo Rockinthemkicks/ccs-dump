@@ -76,6 +76,12 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> Prefs.setSpeak(this@MainActivity, on) }
         })
 
+        col.addView(CheckBox(this).apply {
+            text = "Also alert when trips change but the total doesn't"
+            isChecked = Prefs.watchList(this@MainActivity)
+            setOnCheckedChangeListener { _, on -> Prefs.setWatchList(this@MainActivity, on) }
+        })
+
         status = TextView(this).apply {
             textSize = 15f
             setTextIsSelectable(true)
@@ -123,6 +129,15 @@ class MainActivity : Activity() {
                 append("In front now: ${s.front ?: "unknown"}\n")
                 append("Watching now: ${if (ccs != null && s.front == ccs) "yes" else "no (CCS isn't in front)"}\n")
                 append("Current total: ${s.confirmed ?: "–"}\n")
+                val trips = s.trips
+                append("Trip list: ")
+                append(when {
+                    !Prefs.watchList(this@MainActivity) -> "not watching (box unticked)"
+                    trips == null -> "not read yet"
+                    trips.isCodes -> trips.items.joinToString().take(300)
+                    else -> "watching ${trips.items.size} pieces of text (no trip codes seen)"
+                })
+                append('\n')
                 append("Last reading: ${s.lastReading}\n")
                 append("Last screen capture: ${s.lastCapture}\n")
                 if (s.textStale) append("CCS's page text is out of date, so using screen captures.\n")

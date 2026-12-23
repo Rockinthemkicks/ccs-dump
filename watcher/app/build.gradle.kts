@@ -13,8 +13,8 @@ android {
         applicationId = "com.rockinthemkicks.ccswatcher"
         minSdk = 30 // screen capture from an accessibility service needs Android 11+
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
 
     // Same fixed debug key as the calendar app, so each new build installs over the last one.

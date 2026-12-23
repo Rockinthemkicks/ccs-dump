@@ -34,6 +34,9 @@ import java.util.Locale
  * expose its text, or may keep exposing an old number, so a screen capture read on the phone
  * (no upload) backs it up and double-checks it. See ChangeDetector.
  *
+ * It also alerts when trips in the list are swapped but the total stays the same (see
+ * ListTracker). That needs the results line on screen, so it knows which part of the list it sees.
+ *
  * No false alarms: a new number must be read twice in a row, at least 0.8 s apart, before it
  * alerts. Screens without a results line (loading, other pages) are ignored.
  */
@@ -48,6 +51,8 @@ class WatcherService : AccessibilityService() {
     private var eventFront: String? = null
 
     private val detector = ChangeDetector(CONFIRM_MS)
+    private val list = ListTracker(CONFIRM_MS)
+    val trips: TripList? get() = list.known
     val confirmed: Int? get() = detector.confirmed
     val textStale: Boolean get() = detector.textStale
     private var lastTreeRead = 0L
@@ -104,16 +109,18 @@ class WatcherService : AccessibilityService() {
         val ccs = Prefs.ccsPackage(this)
         val fg = foregroundApp()
         front = fg
-        if (ccs == null || fg != ccs) { detector.pause(); return }
+        if (ccs == null || fg != ccs) { detector.pause(); list.pause(); return }
 
         val now = SystemClock.uptimeMillis()
         if (now - lastTreeRead < MIN_GAP_MS) return
         lastTreeRead = now
-        val total = readTree(ccs)
-        if (total != null) {
+        val page = readTree(ccs)
+        val total = page?.total
+        if (page != null && total != null) {
             if (!detector.textStale) lastReading = "$total (screen text) at ${clock()}"
             report(detector.onText(total, now))
-            if (detector.pending) {
+            if (!detector.textStale) checkList(total, page.visible, true, now)
+            if (detector.pending || list.pending) {
                 main.removeCallbacks(readSoon)
                 main.postDelayed(readSoon, CONFIRM_MS + 50)
             }
@@ -137,7 +144,9 @@ class WatcherService : AccessibilityService() {
                 else -> "$t"
             } + " at ${clock()}"
             if (t != null && foregroundApp() == ccs) {
-                report(detector.onCapture(t, SystemClock.uptimeMillis()))
+                val at = SystemClock.uptimeMillis()
+                report(detector.onCapture(t, at))
+                if (total == null || detector.textStale) checkList(t, text.lines(), false, at)
                 if (total == null || detector.textStale) lastReading = "$t (screen capture) at ${clock()}"
             }
         }
@@ -145,8 +154,22 @@ class WatcherService : AccessibilityService() {
 
     private fun report(change: Pair<Int, Int>?) {
         val (from, to) = change ?: return
+        list.reset() // the list changed along with the total; one alert is enough
         Prefs.recordAlert(this, "$from → $to at ${clock()}")
         alerter.alert(from, to)
+    }
+
+    /** Looks for swapped trips, but only while the total itself is steady. */
+    private fun checkList(total: Int, texts: List<String>, fromScreenText: Boolean, now: Long) {
+        if (!Prefs.watchList(this) || detector.pending || total != detector.confirmed) return
+        val trips = ListTracker.from(texts, rowsAllowed = fromScreenText) ?: return
+        // Screen text and captures can read the same list differently, so never compare the two.
+        val source = if (fromScreenText) "text" else "capture"
+        val change = list.onList(trips.copy(key = "$source:${trips.key}"), now) ?: return
+        val detail = if (change.isCodes)
+            "New: ${change.new.joinToString()}. Gone: ${change.gone.joinToString()}" else null
+        Prefs.recordAlert(this, "trip list changed at ${clock()}" + (detail?.let { ". $it" } ?: ""))
+        alerter.alertList(total, detail)
     }
 
     /** The app in front: from the window list, then the active window, then window events. */
@@ -159,20 +182,28 @@ class WatcherService : AccessibilityService() {
         return if (pkg != null && !isOverlay(pkg)) pkg else eventFront
     }
 
-    /** Reads the results total from every window belonging to [pkg]. */
-    private fun readTree(pkg: String): Int? {
+    /** What the page's exposed text says. [visible] is only what's on screen right now. */
+    private class PageText(val total: Int, val visible: List<String>)
+
+    /** Reads the results from every window belonging to [pkg]; null if there's no results line. */
+    private fun readTree(pkg: String): PageText? {
         // Android keeps a copy of the screen text and only updates it when the app announces a
         // change, which web pages don't do reliably. Drop the copy so this reads the live text.
         if (Build.VERSION.SDK_INT >= 33) clearCache()
         val ws = try { windows } catch (e: Exception) { emptyList<AccessibilityWindowInfo>() }
         for (w in ws) {
             val r = w.root ?: continue
-            if (r.packageName?.toString() != pkg) continue
-            val t = findTotal(r)
-            if (t != null) return t
+            if (r.packageName?.toString() == pkg) readPage(r)?.let { return it }
         }
         val r = rootInActiveWindow ?: return null
-        return if (r.packageName?.toString() == pkg) findTotal(r) else null
+        return if (r.packageName?.toString() == pkg) readPage(r) else null
+    }
+
+    private fun readPage(root: AccessibilityNodeInfo): PageText? {
+        // Prefer what's visible: the page can keep an earlier search's line hidden.
+        val visible = collectText(root, visibleOnly = true)
+        findTotalInParts(visible)?.let { return PageText(it, visible) }
+        return findTotalInParts(collectText(root))?.let { PageText(it, emptyList()) }
     }
 
     private var captureError = "failed"
@@ -272,6 +303,7 @@ class WatcherService : AccessibilityService() {
     private fun learn(sb: StringBuilder, pkg: String, total: Int, how: String) {
         Prefs.setCcsPackage(this, pkg)
         detector.reset(total)
+        list.reset()
         lastReading = "$total ($how) at ${clock()}"
         sb.append("\n✓ Found \"of $total Search Results\" in $pkg using $how. ")
             .append("The watcher now watches this app and alerts when $total changes.")
@@ -281,6 +313,7 @@ class WatcherService : AccessibilityService() {
     fun forgetCcs() {
         Prefs.setCcsPackage(this, null)
         detector.reset(null)
+        list.reset()
         lastReading = "none yet"
     }
 

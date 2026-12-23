@@ -43,12 +43,21 @@ class Alerter(private val ctx: Context) {
     fun alert(from: Int, to: Int, test: Boolean = false) {
         val line = if (test) "Test. Search results changed from $from to $to"
                    else "Search results changed from $from to $to"
+        fire(if (test) "Test alert" else "Search results: $from → $to", line, line)
+    }
+
+    /** Same number of results, but different trips. */
+    fun alertList(total: Int, detail: String?) =
+        fire("Trip list changed", detail ?: "Still $total results, but the trips are different",
+            "Trip list changed. Still $total results.")
+
+    private fun fire(title: String, text: String, spoken: String) {
         playSound()
         vibrate()
         if (Prefs.speak(ctx)) main.postDelayed({
-            if (ttsReady) tts?.speak(line, TextToSpeech.QUEUE_FLUSH, Bundle(), "change")
+            if (ttsReady) tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, Bundle(), "change")
         }, 1800)
-        notify(if (test) "Test alert" else "Search results: $from → $to", line)
+        notify(title, text)
     }
 
     /** Short sound to confirm the snapshot was taken. */
